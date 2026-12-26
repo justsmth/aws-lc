@@ -18,6 +18,7 @@
 #include <openssl/curve25519.h>
 #include <openssl/dh.h>
 #include <openssl/digest.h>
+#include <openssl/dsa.h>
 #include <openssl/ec.h>
 #include <openssl/ecdsa.h>
 #include <openssl/ecdh.h>
@@ -29,6 +30,7 @@
 #include <openssl/md4.h>
 #include <openssl/md5.h>
 #include <openssl/obj.h>
+#include <openssl/pkcs8.h>
 #include <openssl/rand.h>
 #include <openssl/rsa.h>
 #include <openssl/service_indicator.h>
@@ -6308,6 +6310,166 @@ TEST(ServiceIndicatorTest, CompositeAEADNotApproved) {
     EXPECT_EQ(0u, ERR_get_error());
     ExpectSHA256Approved();
   }
+}
+
+TEST(ServiceIndicatorTest, SPAKE2NotApproved) {
+  const uint8_t kAlice[] = {'a'}, kBob[] = {'b'};
+  bssl::UniquePtr<SPAKE2_CTX> alice(SPAKE2_CTX_new(
+      spake2_role_alice, kAlice, sizeof(kAlice), kBob, sizeof(kBob)));
+  bssl::UniquePtr<SPAKE2_CTX> bob(SPAKE2_CTX_new(
+      spake2_role_bob, kBob, sizeof(kBob), kAlice, sizeof(kAlice)));
+  ASSERT_TRUE(alice && bob);
+
+  uint8_t alice_msg[SPAKE2_MAX_MSG_SIZE], bob_msg[SPAKE2_MAX_MSG_SIZE];
+  size_t alice_msg_len, bob_msg_len;
+  uint64_t before = FIPS_service_indicator_before_call();
+  ASSERT_TRUE(SPAKE2_generate_msg(alice.get(), alice_msg, &alice_msg_len,
+                                  sizeof(alice_msg), kPlaintext, 16));
+  ASSERT_TRUE(SPAKE2_generate_msg(bob.get(), bob_msg, &bob_msg_len,
+                                  sizeof(bob_msg), kPlaintext, 16));
+  EXPECT_EQ(before, FIPS_service_indicator_after_call());
+  ExpectSHA256Approved();
+
+  uint8_t alice_key[SPAKE2_MAX_KEY_SIZE], bob_key[SPAKE2_MAX_KEY_SIZE];
+  size_t alice_key_len, bob_key_len;
+  before = FIPS_service_indicator_before_call();
+  ASSERT_TRUE(SPAKE2_process_msg(alice.get(), alice_key, &alice_key_len,
+                                 sizeof(alice_key), bob_msg, bob_msg_len));
+  ASSERT_TRUE(SPAKE2_process_msg(bob.get(), bob_key, &bob_key_len,
+                                 sizeof(bob_key), alice_msg, alice_msg_len));
+  EXPECT_EQ(before, FIPS_service_indicator_after_call());
+  EXPECT_EQ(Bytes(alice_key, alice_key_len), Bytes(bob_key, bob_key_len));
+  ExpectSHA256Approved();
+}
+
+TEST(ServiceIndicatorTest, BytesToKeyNotApproved) {
+  uint8_t key[EVP_MAX_KEY_LENGTH], iv[EVP_MAX_IV_LENGTH];
+  // The first block of output is a single digest of the data and salt.
+  uint8_t expected[SHA256_DIGEST_LENGTH];
+  uint8_t input[16 + PKCS5_SALT_LEN];
+  OPENSSL_memcpy(input, kPlaintext, 16);
+  OPENSSL_memcpy(input + 16, kAESIV, PKCS5_SALT_LEN);
+  SHA256(input, sizeof(input), expected);
+
+  uint64_t before = FIPS_service_indicator_before_call();
+  ASSERT_EQ(32, EVP_BytesToKey(EVP_aes_256_cbc(), EVP_sha256(), kAESIV,
+                               kPlaintext, 16, 1, key, iv));
+  EXPECT_EQ(before, FIPS_service_indicator_after_call());
+  EXPECT_EQ(Bytes(expected), Bytes(key, 32));
+  ExpectSHA256Approved();
+
+  before = FIPS_service_indicator_before_call();
+  ASSERT_EQ(32, EVP_BytesToKey(EVP_aes_256_cbc(), EVP_sha256(), kAESIV,
+                               kPlaintext, 16, 3, key, iv));
+  EXPECT_EQ(before, FIPS_service_indicator_after_call());
+  ExpectSHA256Approved();
+
+  // The lock must also be released on failure.
+  EXPECT_EQ(0, EVP_BytesToKey(EVP_aes_256_cbc(), /*md=*/nullptr, kAESIV,
+                              kPlaintext, 16, 1, key, iv));
+  ERR_clear_error();
+  ExpectSHA256Approved();
+}
+
+TEST(ServiceIndicatorTest, EncryptedPrivateKeyNotApproved) {
+  bssl::UniquePtr<EC_KEY> ec_key(
+      EC_KEY_new_by_curve_name(NID_X9_62_prime256v1));
+  bssl::UniquePtr<EVP_PKEY> pkey(EVP_PKEY_new());
+  ASSERT_TRUE(ec_key && pkey);
+  ASSERT_TRUE(EC_KEY_generate_key(ec_key.get()));
+  ASSERT_TRUE(EVP_PKEY_set1_EC_KEY(pkey.get(), ec_key.get()));
+
+  // This password, salt, and iteration count would be approved for a direct
+  // PBKDF2 call.
+  const char kPassword[] = "correct horse battery staple";
+  const int kIterations = 1000;
+  const struct {
+    const char *name;
+    int pbe_nid;
+    const EVP_CIPHER *cipher;
+    const uint8_t *salt;
+    size_t salt_len;
+  } kTests[] = {
+      {"PBES2 AES-128-CBC", -1, EVP_aes_128_cbc(), kAESIV, sizeof(kAESIV)},
+      {"PBES2 AES-256-CBC, random salt", -1, EVP_aes_256_cbc(), nullptr, 16},
+      {"PBES1 3DES-CBC", NID_pbe_WithSHA1And3_Key_TripleDES_CBC, nullptr,
+       kAESIV, sizeof(kAESIV)},
+  };
+  for (const auto &test : kTests) {
+    SCOPED_TRACE(test.name);
+    bssl::ScopedCBB cbb;
+    ASSERT_TRUE(CBB_init(cbb.get(), 0));
+    uint64_t before = FIPS_service_indicator_before_call();
+    ASSERT_TRUE(PKCS8_marshal_encrypted_private_key(
+        cbb.get(), test.pbe_nid, test.cipher, kPassword, strlen(kPassword),
+        test.salt, test.salt_len, kIterations, pkey.get()));
+    EXPECT_EQ(before, FIPS_service_indicator_after_call());
+    ExpectSHA256Approved();
+
+    CBS cbs;
+    CBS_init(&cbs, CBB_data(cbb.get()), CBB_len(cbb.get()));
+    before = FIPS_service_indicator_before_call();
+    bssl::UniquePtr<EVP_PKEY> parsed(PKCS8_parse_encrypted_private_key(
+        &cbs, kPassword, strlen(kPassword)));
+    EXPECT_EQ(before, FIPS_service_indicator_after_call());
+    ASSERT_TRUE(parsed);
+    EXPECT_EQ(1, EVP_PKEY_cmp(pkey.get(), parsed.get()));
+    ExpectSHA256Approved();
+
+    // The wrong password fails only after the key derivation has run.
+    CBS_init(&cbs, CBB_data(cbb.get()), CBB_len(cbb.get()));
+    before = FIPS_service_indicator_before_call();
+    parsed.reset(PKCS8_parse_encrypted_private_key(&cbs, kPassword,
+                                                   strlen(kPassword) - 1));
+    EXPECT_EQ(before, FIPS_service_indicator_after_call());
+    EXPECT_FALSE(parsed);
+    ERR_clear_error();
+    ExpectSHA256Approved();
+  }
+
+  // Encryption with an unknown scheme fails after drawing the random salt.
+  bssl::ScopedCBB cbb;
+  ASSERT_TRUE(CBB_init(cbb.get(), 0));
+  const uint64_t before = FIPS_service_indicator_before_call();
+  EXPECT_FALSE(PKCS8_marshal_encrypted_private_key(
+      cbb.get(), NID_undef, nullptr, kPassword, strlen(kPassword), nullptr, 0,
+      kIterations, pkey.get()));
+  EXPECT_EQ(before, FIPS_service_indicator_after_call());
+  ERR_clear_error();
+  ExpectSHA256Approved();
+}
+
+TEST(ServiceIndicatorTest, DSAParameterGenerationNotApproved) {
+  // This seed, from FIPS 186-1, Appendix 5, avoids a long search.
+  static const uint8_t kSeed[20] = {
+      0xd5, 0x01, 0x4e, 0x4b, 0x60, 0xef, 0x2b, 0xa8, 0xb6, 0x21,
+      0x1b, 0x40, 0x62, 0xba, 0x32, 0x24, 0xe0, 0x42, 0x7d, 0xd3};
+  for (const uint8_t *seed : {kSeed, static_cast<const uint8_t *>(nullptr)}) {
+    SCOPED_TRACE(seed != nullptr);
+    bssl::UniquePtr<DSA> dsa(DSA_new());
+    ASSERT_TRUE(dsa);
+    const uint64_t before = FIPS_service_indicator_before_call();
+    ASSERT_TRUE(DSA_generate_parameters_ex(
+        dsa.get(), 512, seed, seed == nullptr ? 0 : sizeof(kSeed), nullptr,
+        nullptr, nullptr));
+    EXPECT_EQ(before, FIPS_service_indicator_after_call());
+    EXPECT_EQ(512u, BN_num_bits(DSA_get0_p(dsa.get())));
+    ExpectSHA256Approved();
+  }
+
+  // Cancel from the callback once q has been found, after hashing the seed.
+  BN_GENCB cb;
+  BN_GENCB_set(
+      &cb, [](int event, int, BN_GENCB *) { return event == 2 ? 0 : 1; },
+      nullptr);
+  bssl::UniquePtr<DSA> dsa(DSA_new());
+  ASSERT_TRUE(dsa);
+  const uint64_t before = FIPS_service_indicator_before_call();
+  EXPECT_FALSE(DSA_generate_parameters_ex(dsa.get(), 512, kSeed, sizeof(kSeed),
+                                          nullptr, nullptr, &cb));
+  EXPECT_EQ(before, FIPS_service_indicator_after_call());
+  ERR_clear_error();
+  ExpectSHA256Approved();
 }
 
 TEST(ServiceIndicatorTest, MD5SHA1NotApproved) {
